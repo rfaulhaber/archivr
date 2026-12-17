@@ -23,22 +23,22 @@ exclude = [
 anyhow = "1"
 camino = { version = "1.2", features = ["serde1"] }
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 crabrave = { version = "2", features = ["cookies"] }
 directories = "6"
 env_logger = "0.11"
-fs-err = { version = "3.2", features = ["tokio"] }
+fs-err = { version = "3.3", features = ["tokio"] }
 log = "0.4"
-minijinja = "3.0"
-open = "5.3"
+minijinja = "3.1"
+open = "5.4"
 parking_lot = "0.13.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal"] }
 url = "2"
 urlencoding = "2"
 
