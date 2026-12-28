@@ -1,3 +1,4 @@
+use crabrave::PostId;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +29,7 @@ pub struct JobState {
     /// the boundary second by design; on `--resume` these seed the seen-set so
     /// already-written files are not rewritten with a severed nav chain.
     #[serde(default)]
-    pub last_page_ids: Vec<String>,
+    pub last_page_ids: Vec<PostId>,
     /// Relative href of the last HTML post written, so the first post of a
     /// resumed run can still link "newer" across the process boundary.
     #[serde(default)]
@@ -192,7 +193,7 @@ mod tests {
             started_at: 1700000000,
             before_cursor: Some(1699990000),
             newest_observed: Some(1699999500),
-            last_page_ids: vec!["101".to_owned(), "100".to_owned()],
+            last_page_ids: vec!["101".into(), "100".into()],
             last_post_href: Some("100.html".to_owned()),
             last_post_file: Some(Utf8PathBuf::from("/tmp/out/100.html")),
             before: Some(1700001000),

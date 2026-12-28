@@ -128,7 +128,7 @@ where
                 }
                 return Err(e.into());
             }
-            Ok(Err(CrabError::RateLimit { retry_after })) => match retry_after {
+            Ok(Err(CrabError::RateLimit { retry_after, .. })) => match retry_after {
                 Some(secs) if secs > MAX_RATE_LIMIT_SLEEP_SECS => {
                     return Err(ApiFailure(format!(
                         "Hit rate limit; the API asks for a {secs}s wait (over an hour, so \
@@ -227,37 +227,36 @@ pub fn is_parse_error(e: &anyhow::Error) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::test_support::crab_error;
     use std::cell::Cell;
 
-    fn api_error(status: u16) -> anyhow::Error {
-        anyhow::Error::new(CrabError::Api {
-            status,
-            message: "test".to_owned(),
-            errors: Vec::new(),
-        })
+    /// An API error whose status comes from the JSON envelope.
+    async fn api_error(status: u16) -> anyhow::Error {
+        anyhow::Error::new(crab_error(200, status).await)
     }
 
-    #[test]
-    fn client_api_error_classification() {
-        assert!(is_client_api_error(&api_error(403)));
-        assert!(is_client_api_error(&api_error(404)));
+    #[tokio::test]
+    async fn client_api_error_classification() {
+        assert!(is_client_api_error(&api_error(403).await));
+        assert!(is_client_api_error(&api_error(404).await));
         // Envelope-level rate limits are not per-item skippable.
-        assert!(!is_client_api_error(&api_error(429)));
-        assert!(!is_client_api_error(&api_error(500)));
+        assert!(!is_client_api_error(&api_error(429).await));
+        assert!(!is_client_api_error(&api_error(500).await));
         assert!(!is_client_api_error(&anyhow::anyhow!("plain error")));
     }
 
-    #[test]
-    fn client_api_error_survives_context_layers() {
+    #[tokio::test]
+    async fn client_api_error_survives_context_layers() {
         let e = api_error(404)
+            .await
             .context("fetching notes")
             .context("giving up after 3 retries");
         assert!(is_client_api_error(&e));
     }
 
-    #[test]
-    fn http_failure_classification() {
-        assert!(is_http_failure(&api_error(500)));
+    #[tokio::test]
+    async fn http_failure_classification() {
+        assert!(is_http_failure(&api_error(500).await));
         assert!(is_http_failure(
             &anyhow::Error::new(ApiFailure("timed out".to_owned())).context("fetching page")
         ));
@@ -320,14 +319,6 @@ mod tests {
         }
     }
 
-    fn unauthorized() -> CrabError {
-        CrabError::Api {
-            status: 401,
-            message: "Unauthorized".to_owned(),
-            errors: Vec::new(),
-        }
-    }
-
     #[tokio::test]
     async fn expired_token_is_renewed_after_a_rate_limit_sleep_before_retrying() {
         let source = FakeSource::new();
@@ -336,18 +327,17 @@ mod tests {
             &source,
             |_client| {
                 attempts.set(attempts.get() + 1);
-                let outcome = if attempts.get() == 1 {
-                    // The token outlives the request but not the sleep.
-                    source.expired.set(true);
-                    Err(CrabError::RateLimit {
-                        retry_after: Some(0),
-                    })
-                } else if source.refreshed() {
-                    Ok(7)
-                } else {
-                    Err(unauthorized())
-                };
-                std::future::ready(outcome)
+                async {
+                    if attempts.get() == 1 {
+                        // The token outlives the request but not the sleep.
+                        source.expired.set(true);
+                        Err(crab_error(429, 429).await)
+                    } else if source.refreshed() {
+                        Ok(7)
+                    } else {
+                        Err(crab_error(401, 401).await)
+                    }
+                }
             },
             true,
         )
@@ -365,12 +355,13 @@ mod tests {
             &source,
             |_client| {
                 attempts.set(attempts.get() + 1);
-                let outcome = if source.refreshed() {
-                    Ok(7)
-                } else {
-                    Err(unauthorized())
-                };
-                std::future::ready(outcome)
+                async {
+                    if source.refreshed() {
+                        Ok(7)
+                    } else {
+                        Err(crab_error(401, 401).await)
+                    }
+                }
             },
             true,
         )
@@ -388,7 +379,7 @@ mod tests {
             &source,
             |_client| {
                 attempts.set(attempts.get() + 1);
-                std::future::ready(Err(unauthorized()))
+                async { Err(crab_error(401, 401).await) }
             },
             true,
         )
@@ -407,7 +398,7 @@ mod tests {
             &source,
             |_client| {
                 attempts.set(attempts.get() + 1);
-                std::future::ready(Err(unauthorized()))
+                async { Err(crab_error(401, 401).await) }
             },
             true,
         )
@@ -435,11 +426,11 @@ mod tests {
         assert_eq!(attempts.get(), 1);
     }
 
-    #[test]
-    fn parse_error_classification() {
+    #[tokio::test]
+    async fn parse_error_classification() {
         let serde_err = serde_json::from_str::<u32>("<html>").unwrap_err();
         let e = anyhow::Error::new(CrabError::Serialization(serde_err)).context("giving up");
         assert!(is_parse_error(&e));
-        assert!(!is_parse_error(&api_error(404)));
+        assert!(!is_parse_error(&api_error(404).await));
     }
 }

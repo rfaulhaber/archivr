@@ -23,6 +23,8 @@ nix run github:rfaulhaber/archivr
 
 You can also add it to your Nix configuration that way.
 
+archivr checks TLS certificates against the operating system's trust store, so a minimal container needs its CA certificates package installed.
+
 ## Prerequisites
 
 ### Register a new Tumblr application
@@ -117,7 +119,7 @@ This will:
 4. Copy the URL from the address bar and paste it into the terminal
 5. archivr extracts the authorization code and completes authentication
 
-The resulting token is saved to disk, so subsequent runs don't need `--headless` again unless the token expires and can't be refreshed.
+The resulting token is saved to disk, so subsequent runs don't need `--headless` again unless Tumblr stops accepting the saved login. If a token can't be refreshed for another reason, such as an outage, archivr exits with code 4 and keeps the saved login.
 
 ### Incremental backups
 

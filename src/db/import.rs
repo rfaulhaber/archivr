@@ -59,8 +59,8 @@ pub fn load_post_file(path: &Utf8Path) -> anyhow::Result<(Post, Option<PostNotes
         .transpose()
         .context("invalid notes")?;
 
-    // `Post` serializes its id as `id` but deserializes it from `id_string`,
-    // so a file it wrote can't be read back as-is.
+    // `Post` reads its id from `id_string`, which archivr 0.7 and earlier
+    // didn't write: their files have only `id`.
     if !object.contains_key("id_string")
         && let Some(id) = object.get("id").cloned()
     {
@@ -152,7 +152,7 @@ pub fn import_json_archive(dir: &Utf8Path, quiet: bool) -> anyhow::Result<Import
             }
             // `write_post` would fail on this id, and its errors abort the
             // import, so it is counted here with the other bad files.
-            Ok((post, _)) if post.id.parse::<i64>().is_err() => {
+            Ok((post, _)) if post.id.as_str().parse::<i64>().is_err() => {
                 summary.record_failure(
                     path,
                     format!("post id `{}` is not a 64-bit integer", post.id),
@@ -227,7 +227,9 @@ fn no_archive_error(dir: &Utf8Path) -> anyhow::Error {
 mod tests {
     use super::*;
     use crate::db::rows::{RowSource, build_rows};
+    use crate::media::collect_video_urls;
     use crate::test_support::post_json;
+    use crabrave::handlers::blog::PostState;
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -303,14 +305,31 @@ mod tests {
     }
 
     #[test]
-    fn load_post_file_patches_id_string() {
-        let dir = TempDir::new("archivr-test-import-load-id");
-        write_file(dir.path(), "123.json", &text_post("123", "hello"), None);
-        let text = fs_err::read_to_string(dir.path().join("123.json")).unwrap();
-        assert!(!text.contains("id_string"), "{text}");
+    fn load_post_file_reads_files_from_archivr_0_7() {
+        let dir = TempDir::new("archivr-test-import-load-0-7");
+        let mut value = post_json("123");
+        let object = value.as_object_mut().unwrap();
+        object.remove("id_string");
+        object.insert("id".to_owned(), json!("123"));
+        object.insert("state".to_owned(), json!("queued"));
+        object.insert(
+            "content".to_owned(),
+            json!([{
+                "type": "video",
+                "media": {"url": "media/videos/a.mp4", "colors": {"c0": "aabbcc"}},
+                "duration": 1234.0,
+            }]),
+        );
+        object.insert(
+            "trail".to_owned(),
+            json!([{"content": [], "layout": [], "is_root_item": false}]),
+        );
+        write_text(dir.path(), "123.json", &value.to_string());
 
         let (post, notes) = load_post_file(&dir.path().join("123.json")).unwrap();
         assert_eq!(post.id, "123");
+        assert_eq!(post.state, Some(PostState::Queue));
+        assert_eq!(collect_video_urls(&post), ["media/videos/a.mp4"]);
         assert!(notes.is_none());
     }
 

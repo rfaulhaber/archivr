@@ -77,7 +77,7 @@ impl ArchiveIndex {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         self.entries.insert(
-            post.id.clone(),
+            post.id.to_string(),
             IndexEntry {
                 timestamp: post.timestamp,
                 summary,

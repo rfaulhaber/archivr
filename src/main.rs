@@ -22,7 +22,8 @@ use archivr::{
 };
 use clap::Parser;
 use archivr::auth::Session;
-use crabrave::handlers::blog::{AvatarResponse, Post, PostsResponse};
+use crabrave::PostId;
+use crabrave::handlers::blog::{AvatarSize, Post, PostType, PostsResponse};
 use tokio::sync::Semaphore;
 
 const PROJECT_QUALIFIER: &str = "com.ryanfaulhaber";
@@ -36,8 +37,8 @@ const EXIT_INTERRUPTED: i32 = 3;
 const EXIT_HTTP_ERROR: u8 = 4;
 const EXIT_RUNTIME_ERROR: u8 = 5;
 
-/// Pixel size requested for `--save-avatar` (the largest Tumblr serves).
-const AVATAR_SIZE: u16 = 512;
+/// Size requested for `--save-avatar` (the largest Tumblr serves).
+const AVATAR_SIZE: AvatarSize = AvatarSize::Px512;
 
 /// Writes a progress line to stdout, treating a closed pipe (e.g. `archivr ... | head`)
 /// as success so the backup keeps running even after the reader goes away.
@@ -882,7 +883,7 @@ async fn run_backup(
     // a few posts per page normal; this set keeps them from being re-processed.
     // Seeded from the resumed job's last committed page so those files (already
     // complete on disk) aren't rewritten with a severed nav chain.
-    let mut seen_ids: HashSet<String> = job.last_page_ids.iter().cloned().collect();
+    let mut seen_ids: HashSet<PostId> = job.last_page_ids.iter().cloned().collect();
     let mut stalled_pages: u32 = 0;
 
     // Nav-chain handoff across a --resume process boundary: the first post this
@@ -924,9 +925,7 @@ async fn run_backup(
                 .await
                 .map_err(|e| anyhow::anyhow!("page fetch task failed: {e}"))??;
 
-            if response.total_posts > 0 {
-                reported_total = reported_total.max(Some(response.total_posts));
-            }
+            reported_total = reported_total.max(response.total_posts.filter(|&total| total > 0));
 
             if response.posts.is_empty() {
                 log::info!("no more posts to fetch, ending backup");
@@ -1042,7 +1041,7 @@ async fn run_backup(
                     continue;
                 }
 
-                ensure_numeric_id(&post.id)?;
+                ensure_numeric_id(post.id.as_str())?;
 
                 log::info!("processing post {}", post.id);
 
@@ -1069,7 +1068,7 @@ async fn run_backup(
                     // JSON mode: write immediately, no navigation
                     let content = render_json(&post, post_notes.as_ref())?;
                     let output_file = if config.directories {
-                        let post_dir = config.output_dir.join(&post.id);
+                        let post_dir = config.output_dir.join(post.id.as_str());
                         if !fs_err::exists(&post_dir)? {
                             fs_err::create_dir(&post_dir)?;
                         }
@@ -1093,7 +1092,7 @@ async fn run_backup(
                     let content = r.render(&post, newer_href, post_notes.as_ref())?;
 
                     let output_file = if config.directories {
-                        let post_dir = config.output_dir.join(&post.id);
+                        let post_dir = config.output_dir.join(post.id.as_str());
                         if !fs_err::exists(&post_dir)? {
                             fs_err::create_dir(&post_dir)?;
                         }
@@ -1102,7 +1101,7 @@ async fn run_backup(
                         config.output_dir.join(format!("{}.html", post.id))
                     };
 
-                    let current_href = post_relative_href(&post.id, config.directories);
+                    let current_href = post_relative_href(post.id.as_str(), config.directories);
                     let file_path = archive_relative_path(&config.output_dir, &output_file)?;
 
                     // Persist this post before the batch's offset can be saved past
@@ -1276,7 +1275,7 @@ async fn run_single_posts(
             }
             Err(e) => return Err(e),
         };
-        ensure_numeric_id(&post.id)?;
+        ensure_numeric_id(post.id.as_str())?;
 
         let post_notes = if config.save_notes {
             fetch_notes_for_post(session, config, &post).await?
@@ -1312,7 +1311,7 @@ async fn run_single_posts(
         };
 
         let output_file = if config.directories {
-            let post_dir = config.output_dir.join(&post.id);
+            let post_dir = config.output_dir.join(post.id.as_str());
             if !fs_err::exists(&post_dir)? {
                 fs_err::create_dir(&post_dir)?;
             }
@@ -1378,33 +1377,20 @@ async fn fetch_avatar(
     session: &Session,
     config: &ResolvedConfig,
 ) -> anyhow::Result<camino::Utf8PathBuf> {
-    let response = api::send_with_retries(
+    let avatar = api::send_with_retries(
         session,
         |client| {
             let blogs = client.blogs(config.blog_name.clone());
-            async move { blogs.avatar(Some(AVATAR_SIZE)).await }
+            async move { blogs.avatar(AVATAR_SIZE).await }
         },
         config.quiet,
     )
     .await?;
-    let bytes = match response {
-        AvatarResponse::ImageData(data) => data,
-        AvatarResponse::ImageUrl { avatar_url } => {
-            let response = session
-                .http_client()
-                .get(&avatar_url)
-                .timeout(api::REQUEST_TIMEOUT)
-                .send()
-                .await?
-                .error_for_status()?;
-            response.bytes().await?.to_vec()
-        }
-    };
-    // The endpoint doesn't say what format it serves, so name the file by
-    // what the bytes actually are.
-    let ext = image_extension_for_bytes(&bytes);
+    // Named by what the bytes actually are, which a CDN's content type can
+    // misreport.
+    let ext = image_extension_for_bytes(&avatar.bytes);
     let dest = config.output_dir.join(format!("avatar.{ext}"));
-    write_atomic(&dest, &bytes)?;
+    write_atomic(&dest, &avatar.bytes)?;
     Ok(dest)
 }
 
@@ -1421,20 +1407,26 @@ fn ensure_numeric_id(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The contents of a `--json` post file.
+#[derive(serde::Serialize)]
+struct PostFile<'a> {
+    /// Repeats the post's `id_string`: archives have always had the id under
+    /// this key, and scripts read it from there.
+    id: &'a PostId,
+    #[serde(flatten)]
+    post: &'a Post,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notes: Option<&'a PostNotes>,
+}
+
 /// Serializes a post for --json output, embedding its captured notes under a
 /// `notes` key when --save-notes is active.
 fn render_json(post: &Post, notes: Option<&PostNotes>) -> anyhow::Result<String> {
-    let content = match notes {
-        Some(n) => {
-            let mut value = serde_json::to_value(post)?;
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("notes".to_owned(), serde_json::to_value(n)?);
-            }
-            serde_json::to_string_pretty(&value)?
-        }
-        None => serde_json::to_string_pretty(post)?,
-    };
-    Ok(content)
+    Ok(serde_json::to_string_pretty(&PostFile {
+        id: &post.id,
+        post,
+        notes,
+    })?)
 }
 
 /// Fetches a post's notes under --save-notes. A client-side rejection (4xx)
@@ -1452,7 +1444,7 @@ async fn fetch_notes_for_post(
     match fetch_post_notes(
         session,
         &config.blog_name,
-        &post.id,
+        post.id.as_str(),
         config.notes_limit,
         config.quiet,
     )
@@ -1546,7 +1538,7 @@ async fn fetch_special_page(
     session: &Session,
     blog_name: &str,
     kind: SpecialKind,
-    before_id: Option<&str>,
+    before_id: Option<&PostId>,
     offset: u64,
     quiet: bool,
 ) -> anyhow::Result<(Vec<Post>, Option<u64>)> {
@@ -1556,7 +1548,7 @@ async fn fetch_special_page(
             |client| {
                 let mut builder = client.blogs(blog_name.to_owned()).drafts();
                 if let Some(id) = before_id {
-                    builder = builder.before_id(id.to_owned());
+                    builder = builder.before_id(id);
                 }
                 builder.send()
             },
@@ -1602,7 +1594,7 @@ async fn fetch_special_page(
             quiet,
         )
         .await
-        .map(|r| (r.liked_posts, Some(r.liked_count))),
+        .map(|r| (r.liked_posts, r.liked_count)),
     }
 }
 
@@ -1639,8 +1631,8 @@ async fn backup_special(
     let media_depth = 1 + usize::from(config.directories);
 
     let mut archived: u64 = 0;
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut before_id: Option<String> = None;
+    let mut seen_ids: HashSet<PostId> = HashSet::new();
+    let mut before_id: Option<PostId> = None;
     let mut offset: u64 = 0;
     let mut reported_total: Option<u64> = None;
 
@@ -1649,7 +1641,7 @@ async fn backup_special(
             session,
             &config.blog_name,
             kind,
-            before_id.as_deref(),
+            before_id.as_ref(),
             offset,
             config.quiet,
         )
@@ -1686,7 +1678,7 @@ async fn backup_special(
         }
 
         for &post in &new_posts {
-            ensure_numeric_id(&post.id)?;
+            ensure_numeric_id(post.id.as_str())?;
 
             if let Some(w) = sinks.media_list.as_deref_mut() {
                 w.record(post)?;
@@ -1700,7 +1692,7 @@ async fn backup_special(
             };
 
             let output_file = if config.directories {
-                let post_dir = subdir.join(&post.id);
+                let post_dir = subdir.join(post.id.as_str());
                 if !fs_err::exists(&post_dir)? {
                     fs_err::create_dir(&post_dir)?;
                 }
@@ -1759,7 +1751,7 @@ async fn backup_special(
     // Likes is the one collection whose endpoint reports a total, and the one
     // where offset pagination is known to fall short of it: Tumblr only
     // exposes the most recent ~1000 likes this way. (Reaching further needs
-    // liked-timestamp cursoring, which crabrave 1.1.1 does not surface.)
+    // liked-timestamp cursoring, which this loop doesn't do.)
     // Not gated on --quiet: an archive silently missing likes contradicts an
     // explicit --likes.
     if let Some(total) = reported_total
@@ -1814,7 +1806,7 @@ fn spawn_fetch(
     } else {
         None
     };
-    let post_type = config.post_type.clone();
+    let post_type = config.post_type.as_deref().map(PostType::from);
     tokio::spawn(async move {
         fetch_page(&session, &blog_name, cursor, tag, post_type, quiet).await
     })
@@ -1826,7 +1818,7 @@ async fn fetch_page(
     blog_name: &str,
     before_cursor: PostTimestamp,
     tag: Option<String>,
-    post_type: Option<String>,
+    post_type: Option<PostType>,
     quiet: bool,
 ) -> anyhow::Result<PostsResponse> {
     api::send_with_retries(
@@ -2109,8 +2101,8 @@ mod tests {
         let json = render_json(&post, None).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(value.get("notes").is_none());
-        // Post deserializes from `id_string` but serializes back out as `id`.
         assert_eq!(value["id"], "123");
+        assert_eq!(value["id_string"], "123");
     }
 
     #[test]
@@ -2355,7 +2347,7 @@ mod tests {
         let dir = TempDir::new("archivr-test-import-count");
         fs_err::write(
             dir.path().join("123.json"),
-            serde_json::to_string(&minimal_post()).unwrap(),
+            render_json(&minimal_post(), None).unwrap(),
         )
         .unwrap();
 
@@ -2381,7 +2373,7 @@ mod tests {
         let dir = TempDir::new("archivr-test-import-locked");
         fs_err::write(
             dir.path().join("123.json"),
-            serde_json::to_string(&minimal_post()).unwrap(),
+            render_json(&minimal_post(), None).unwrap(),
         )
         .unwrap();
         let _held = lock_output_dir(dir.path()).unwrap();

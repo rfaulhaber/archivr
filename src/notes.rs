@@ -35,13 +35,11 @@ pub struct PostNotes {
 /// misbehaving server cannot loop the fetch forever; the API serves it as a
 /// string, and one that doesn't parse as a timestamp ends pagination too.
 fn next_cursor(current: Option<i64>, response: &NotesResponse) -> Option<i64> {
-    let next: i64 = response
-        .links
-        .as_ref()?
-        .next
-        .as_ref()?
-        .query_params
-        .before_timestamp
+    let link = response.links.as_ref()?.next.as_ref()?;
+    let next: i64 = link
+        .query_pairs()
+        .into_iter()
+        .find_map(|(key, value)| (key == "before_timestamp").then_some(value))?
         .parse()
         .ok()?;
     match current {
@@ -84,7 +82,7 @@ pub async fn fetch_post_notes(
                     .notes(post_id.to_owned())
                     .mode(NoteMode::All);
                 if let Some(ts) = cursor {
-                    builder = builder.before_timestamp(ts);
+                    builder = builder.before(ts);
                 }
                 builder.send()
             },
@@ -92,7 +90,7 @@ pub async fn fetch_post_notes(
         )
         .await?;
 
-        out.total_notes = out.total_notes.max(response.total_notes);
+        out.total_notes = out.total_notes.max(response.total_notes.unwrap_or(0));
         if response.notes.is_empty() && response.rollup_notes.is_empty() {
             break;
         }
