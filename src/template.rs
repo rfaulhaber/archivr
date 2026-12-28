@@ -161,40 +161,23 @@ pub fn build_older_nav_link(href: &str) -> String {
 
 /// Renders NPF text together with its inline formatting ranges into escaped HTML.
 ///
-/// NPF `start`/`end` indices count UTF-16 code units (Tumblr treats the text as a
-/// JS-style string), so the text is sliced in UTF-16 space to stay correct across
-/// multi-byte characters and emoji. The text is split at every range boundary and
-/// each segment is wrapped in all formats covering it, which produces well-formed
-/// nesting even when the source ranges overlap.
+/// NPF `start`/`end` indices count Unicode code points, so an emoji can count as
+/// one where a JS string has two units. The text is split at every range boundary
+/// and each segment is wrapped in all formats covering it, which produces
+/// well-formed nesting even when the source ranges overlap.
 fn render_formatted_text(text: &str, formatting: &[InlineFormat]) -> String {
     if formatting.is_empty() {
         return html_escape(text);
     }
 
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let len = units.len();
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
 
-    // A range boundary landing between the halves of a surrogate pair would
-    // split a code point and render U+FFFD; snap such boundaries back onto
-    // the pair's start. The snapped ranges drive both the segment boundaries
-    // and the coverage test below, so the two always agree on which side of
-    // the pair a format ends.
-    let snap = |i: usize| {
-        let i = i.min(len);
-        if i > 0
-            && i < len
-            && (0xDC00..0xE000).contains(&units[i])
-            && (0xD800..0xDC00).contains(&units[i - 1])
-        {
-            i - 1
-        } else {
-            i
-        }
-    };
+    // Clamped so that a range running past the text still has its end among
+    // the segment boundaries.
     let ranges: Vec<(usize, usize, &InlineFormat)> = formatting
         .iter()
-        .filter(|f| f.start < f.end)
-        .map(|f| (snap(f.start), snap(f.end), f))
+        .map(|f| (f.start.min(len), f.end.min(len), f))
         .filter(|(start, end, _)| start < end)
         .collect();
 
@@ -222,9 +205,8 @@ fn render_formatted_text(text: &str, formatting: &[InlineFormat]) -> String {
         for (open, _) in &tags {
             html.push_str(open);
         }
-        html.push_str(&html_escape(&String::from_utf16_lossy(
-            &units[seg_start..seg_end],
-        )));
+        let segment: String = chars[seg_start..seg_end].iter().collect();
+        html.push_str(&html_escape(&segment));
         for (_, close) in tags.iter().rev() {
             html.push_str(close);
         }
@@ -1201,15 +1183,10 @@ mod tests {
     }
 
     #[test]
-    fn render_snaps_format_boundary_inside_surrogate_pair() {
-        // 😀 is two UTF-16 code units; a boundary at index 1 lands between
-        // them. It must snap to a code-point boundary instead of emitting
-        // U+FFFD halves.
-        let post = text_block("😀ab", vec![fmt(1, 4, "bold")]);
+    fn render_clamps_formatting_that_ends_past_the_text() {
+        let post = text_block("😀ab", vec![fmt(1, 9, "bold")]);
         let html = PostRenderer::new().unwrap().render(&post, None, None).unwrap();
-        assert!(!html.contains('\u{FFFD}'));
-        assert!(html.contains("😀"));
-        assert!(html.contains("ab</strong>"));
+        assert!(html.contains("😀<strong>ab</strong>"));
     }
 
     #[test]
@@ -1251,11 +1228,18 @@ mod tests {
     }
 
     #[test]
-    fn render_formatting_uses_utf16_offsets() {
-        // The emoji is two UTF-16 code units, so bolding "bold" starts at index 2.
-        let post = text_block("😀bold", vec![fmt(2, 6, "bold")]);
+    fn render_formatting_after_an_emoji_is_not_shifted() {
+        let post = text_block("😀bold text", vec![fmt(1, 5, "bold")]);
         let html = PostRenderer::new().unwrap().render(&post, None, None).unwrap();
-        assert!(html.contains("😀<strong>bold</strong>"));
+        assert!(html.contains("😀<strong>bold</strong> text"));
+    }
+
+    #[test]
+    fn render_formatting_covers_a_final_emoji() {
+        // Text and range as Tumblr sent them.
+        let post = text_block("I'm Handsome 🫦", vec![fmt(0, 14, "bold")]);
+        let html = PostRenderer::new().unwrap().render(&post, None, None).unwrap();
+        assert!(html.contains("<strong>I&#39;m Handsome 🫦</strong>"));
     }
 
     #[test]
