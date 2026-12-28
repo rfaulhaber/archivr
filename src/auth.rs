@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use camino::{Utf8Path, Utf8PathBuf};
 use crabrave::{
-    Crabrave,
+    CrabError, Crabrave,
     oauth::{OAuth2Token, OAuthScope},
 };
 use serde::{Deserialize, Serialize};
@@ -82,12 +82,13 @@ fn make_oauth_config(
     consumer_key: &str,
     consumer_secret: &str,
 ) -> crabrave::CrabResult<crabrave::oauth::OAuth2Config> {
-    crabrave::oauth::OAuth2Config::new(
+    let config = crabrave::oauth::OAuth2Config::new(
         consumer_key.to_owned(),
         consumer_secret.to_owned(),
         format!("http://localhost:{}/redirect", crate::DEFAULT_CALLBACK_PORT),
         vec![OAuthScope::Basic, OAuthScope::Offline],
-    )
+    )?;
+    Ok(config.with_timeout(crate::api::REQUEST_TIMEOUT))
 }
 
 fn auth_from_token(token: IssuedToken, previous_refresh: Option<String>) -> Auth {
@@ -451,8 +452,8 @@ pub async fn authenticate(
 }
 
 /// The saved credentials, refreshed if expired; `None` when there are none
-/// usable (missing, unreadable, or expired with no working refresh token),
-/// in which case the interactive flow is the only way forward.
+/// usable (missing, unreadable, or expired with no refresh token that Tumblr
+/// still accepts), in which case the interactive flow is the only way forward.
 async fn load_saved_auth(
     consumer_key: &str,
     consumer_secret: &str,
@@ -485,16 +486,27 @@ async fn load_saved_auth(
     };
     log::info!("access token expired, attempting refresh");
     let oauth_config = make_oauth_config(consumer_key, consumer_secret)?;
-    match oauth_config.refresh_access_token(refresh_token).await {
-        Ok(new_token) => {
-            let refreshed = auth_from_token(new_token.into(), auth.refresh_token);
-            save_auth(&refreshed, auth_file_path)?;
-            Ok(Some(refreshed))
-        }
-        Err(e) => {
-            log::warn!("token refresh failed: {e}, falling back to interactive auth");
+    let Some(new_token) = accepted(oauth_config.refresh_access_token(refresh_token).await)? else {
+        return Ok(None);
+    };
+    let refreshed = auth_from_token(new_token.into(), auth.refresh_token);
+    save_auth(&refreshed, auth_file_path)?;
+    Ok(Some(refreshed))
+}
+
+/// The outcome of a token refresh: the new token, or `None` when Tumblr no
+/// longer accepts the refresh token, which only a new login can fix. Any other
+/// failure is an error, so that an outage ends an unattended run instead of
+/// leaving it waiting for someone to log in.
+fn accepted<T>(refresh: Result<T, CrabError>) -> anyhow::Result<Option<T>> {
+    match refresh {
+        Ok(token) => Ok(Some(token)),
+        Err(CrabError::OAuth { error, .. }) if error == "invalid_grant" => {
+            log::warn!("the saved login has expired or was revoked; a new login is needed");
             Ok(None)
         }
+        Err(e) => Err(anyhow::Error::new(e)
+            .context("could not refresh the expired access token (the saved login was kept)")),
     }
 }
 
@@ -503,6 +515,7 @@ async fn load_saved_auth(
 mod tests {
     use super::*;
     use crate::api::ClientSource as _;
+    use crate::test_support::crab_error;
 
     fn temp_auth_path(tag: &str) -> camino::Utf8PathBuf {
         let dir = std::env::temp_dir();
@@ -555,6 +568,32 @@ mod tests {
         let to_site = sent("https://www.tumblr.com/video_file/1").unwrap();
         assert!(to_site.contains("pfg=one") && to_site.contains("sid=two"), "{to_site}");
         assert_eq!(sent("https://web.archive.org/web/0/x"), None);
+    }
+
+    /// The error for a token request that Tumblr refused with an OAuth `code`.
+    /// Only crabrave can construct it, so this has crabrave read the code from
+    /// a login callback.
+    fn refused(code: &str) -> CrabError {
+        crabrave::oauth::callback_code(&format!("/redirect?error={code}"), "state").unwrap_err()
+    }
+
+    #[test]
+    fn a_refresh_token_tumblr_no_longer_accepts_calls_for_a_new_login() {
+        assert_eq!(accepted::<()>(Err(refused("invalid_grant"))).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_outage_during_a_refresh_is_an_error_instead_of_a_new_login() {
+        for status in [429, 500, 502] {
+            let error = accepted::<()>(Err(crab_error(status, status).await)).unwrap_err();
+            assert!(crate::api::is_http_failure(&error), "{status}: {error:#}");
+        }
+    }
+
+    #[test]
+    fn refused_app_credentials_are_an_error_instead_of_a_new_login() {
+        let error = accepted::<()>(Err(refused("invalid_client"))).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid_client"), "{error:#}");
     }
 
     #[test]
