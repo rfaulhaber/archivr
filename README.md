@@ -23,6 +23,8 @@ nix run github:rfaulhaber/archivr
 
 You can also add it to your Nix configuration that way.
 
+archivr checks TLS certificates against the operating system's trust store, so a minimal container needs its CA certificates package installed.
+
 ## Prerequisites
 
 ### Register a new Tumblr application

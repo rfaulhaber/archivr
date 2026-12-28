@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use camino::{Utf8Path, Utf8PathBuf};
-use crabrave::{CookieJar, Crabrave, oauth::OAuthScope};
+use crabrave::{
+    Crabrave,
+    oauth::{OAuth2Token, OAuthScope},
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +28,25 @@ impl Auth {
     }
 }
 
-fn compute_expires_at(token: &crabrave::oauth::OAuth2Token) -> Option<i64> {
+/// The parts of an [`OAuth2Token`] archivr keeps. Only crabrave can construct
+/// that type, and the tests need tokens that no server issued.
+struct IssuedToken {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+impl From<OAuth2Token> for IssuedToken {
+    fn from(token: OAuth2Token) -> Self {
+        Self {
+            access_token: token.access_token,
+            refresh_token: token.refresh_token,
+            expires_in: token.expires_in,
+        }
+    }
+}
+
+fn compute_expires_at(token: &IssuedToken) -> Option<i64> {
     token
         .expires_in
         .map(|secs| chrono::Utc::now().timestamp() + secs as i64)
@@ -69,7 +90,7 @@ fn make_oauth_config(
     )
 }
 
-fn auth_from_token(token: crabrave::oauth::OAuth2Token, previous_refresh: Option<String>) -> Auth {
+fn auth_from_token(token: IssuedToken, previous_refresh: Option<String>) -> Auth {
     let expires_at = compute_expires_at(&token);
     Auth {
         access_token: token.access_token,
@@ -81,6 +102,11 @@ fn auth_from_token(token: crabrave::oauth::OAuth2Token, previous_refresh: Option
 
 /// Base URL for Tumblr's internal dashboard API
 const DASHBOARD_API_URL: &str = "https://www.tumblr.com/api/v2";
+
+/// The URL that cookies from `--cookies-file` are sent to.
+const COOKIE_URL: &str = "https://www.tumblr.com";
+
+const USER_AGENT: &str = concat!("archivr/", env!("CARGO_PKG_VERSION"));
 
 /// The authenticated API session for a run: the current credentials, the
 /// client built from them, and everything needed to rebuild that client
@@ -95,8 +121,10 @@ struct SessionInner {
     consumer_key: String,
     consumer_secret: String,
     auth_file_path: Utf8PathBuf,
-    cookie_jar: Option<Arc<CookieJar>>,
+    /// `name=value` pairs from `--cookies-file`.
+    cookies: Vec<String>,
     dashboard: bool,
+    http_client: reqwest::Client,
     state: parking_lot::Mutex<SessionState>,
     /// Serializes renewals. Tumblr may rotate the refresh token on use, so
     /// two tasks renewing from the same snapshot would have the loser's
@@ -119,23 +147,25 @@ impl Session {
         consumer_secret: &str,
         auth: Auth,
         auth_file_path: Utf8PathBuf,
-        cookie_jar: Option<Arc<CookieJar>>,
+        cookies: Vec<String>,
         dashboard: bool,
     ) -> anyhow::Result<Self> {
         let client = build_client(
             consumer_key,
             consumer_secret,
             &auth.access_token,
-            cookie_jar.clone(),
+            &cookies,
             dashboard,
         )?;
+        let http_client = build_http_client(&cookies)?;
         Ok(Self {
             inner: Arc::new(SessionInner {
                 consumer_key: consumer_key.to_owned(),
                 consumer_secret: consumer_secret.to_owned(),
                 auth_file_path,
-                cookie_jar,
+                cookies,
                 dashboard,
+                http_client,
                 state: parking_lot::Mutex::new(SessionState {
                     auth,
                     client,
@@ -146,10 +176,10 @@ impl Session {
         })
     }
 
-    /// The underlying HTTP client, for fetching media that needs no
-    /// authorization. Shares its connection pool with the API client.
+    /// The HTTP client for fetching media, which needs no authorization. It
+    /// sends the `--cookies-file` cookies, but not the access token.
     pub fn http_client(&self) -> reqwest::Client {
-        self.inner.state.lock().client.client().clone()
+        self.inner.http_client.clone()
     }
 
     /// The refresh token to renew with and the generation it belongs to.
@@ -163,7 +193,7 @@ impl Session {
     /// without changing anything when another renewal was adopted in the
     /// meantime: that one's credentials are newer, and the server may
     /// already have rotated the refresh token this result was derived from.
-    fn adopt(&self, generation: u64, token: crabrave::oauth::OAuth2Token) -> anyhow::Result<bool> {
+    fn adopt(&self, generation: u64, token: IssuedToken) -> anyhow::Result<bool> {
         let mut state = self.inner.state.lock();
         if state.generation != generation {
             return Ok(false);
@@ -173,7 +203,7 @@ impl Session {
             &self.inner.consumer_key,
             &self.inner.consumer_secret,
             &auth.access_token,
-            self.inner.cookie_jar.clone(),
+            &self.inner.cookies,
             self.inner.dashboard,
         )?;
         // The server has already retired the old refresh token by now, so the
@@ -221,7 +251,7 @@ impl Session {
                 "the access token has expired and could not be refreshed; \
                  run again with --reauth to sign in afresh",
             )?;
-        self.adopt(generation, token)?;
+        self.adopt(generation, token.into())?;
         log::info!("access token renewed");
         Ok(true)
     }
@@ -246,7 +276,7 @@ fn build_client(
     consumer_key: &str,
     consumer_secret: &str,
     access_token: &str,
-    cookie_jar: Option<Arc<CookieJar>>,
+    cookies: &[String],
     dashboard: bool,
 ) -> anyhow::Result<Crabrave> {
     let mut builder = Crabrave::builder()
@@ -254,8 +284,8 @@ fn build_client(
         .consumer_secret(consumer_secret.to_owned())
         .access_token(access_token);
 
-    if let Some(jar) = cookie_jar {
-        builder = builder.cookie_jar(jar);
+    for cookie in cookies {
+        builder = builder.add_cookie(cookie, COOKIE_URL);
     }
 
     if dashboard {
@@ -264,6 +294,23 @@ fn build_client(
 
     let client = builder.build()?;
     Ok(client)
+}
+
+fn build_http_client(cookies: &[String]) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().user_agent(USER_AGENT);
+    if !cookies.is_empty() {
+        builder = builder.cookie_provider(Arc::new(cookie_jar(cookies)?));
+    }
+    builder.build().context("setting up the HTTP client")
+}
+
+fn cookie_jar(cookies: &[String]) -> anyhow::Result<reqwest::cookie::Jar> {
+    let url: url::Url = COOKIE_URL.parse()?;
+    let jar = reqwest::cookie::Jar::default();
+    for cookie in cookies {
+        jar.add_cookie_str(cookie, &url);
+    }
+    Ok(jar)
 }
 
 async fn interactive_auth(
@@ -289,16 +336,16 @@ async fn interactive_auth(
             Ok(()) => log::debug!("opened browser for authentication"),
             Err(_e) => log::debug!("could not open browser automatically"),
         }
-        crate::capture_callback(csrf_token.secret()).await?
+        crate::capture_callback(&csrf_token).await?
     };
 
     // Verify CSRF state parameter. Tumblr always echoes `state`, so a callback
     // without one cannot be a genuine redirect — treat it as hostile rather
     // than skipping verification.
     match state {
-        Some(ref s) if s != csrf_token.secret() => {
+        Some(ref s) if *s != csrf_token => {
             return Err(crate::ArchivrError::CsrfMismatch {
-                expected: csrf_token.secret().clone(),
+                expected: csrf_token,
                 actual: s.clone(),
             }
             .into());
@@ -307,23 +354,21 @@ async fn interactive_auth(
         Some(_) => {}
     }
 
-    let auth = auth_from_token(oauth_config.exchange_code(code).await?, None);
+    let auth = auth_from_token(oauth_config.exchange_code(code).await?.into(), None);
     save_auth(&auth, auth_file_path)?;
     Ok(auth)
 }
 
-/// Parses a Netscape/Mozilla-format cookie file into a [`CookieJar`].
+/// Parses a Netscape/Mozilla-format cookie file into `name=value` pairs,
+/// keeping only Tumblr's cookies.
 ///
 /// The format is tab-separated with fields:
 /// `domain \t include_subdomains \t path \t secure \t expiry \t name \t value`
 ///
 /// Lines starting with `#` are comments and blank lines are skipped.
-fn parse_cookie_file(path: &Utf8Path) -> anyhow::Result<Arc<CookieJar>> {
+fn parse_cookie_file(path: &Utf8Path) -> anyhow::Result<Vec<String>> {
     let contents = fs_err::read_to_string(path)?;
-    let jar = CookieJar::default();
-    let tumblr_url: url::Url = "https://www.tumblr.com"
-        .parse()
-        .map_err(|e| anyhow::anyhow!("failed to parse tumblr URL: {e}"))?;
+    let mut cookies = Vec::new();
 
     for (lineno, line) in contents.lines().enumerate() {
         let line = line.trim();
@@ -359,10 +404,10 @@ fn parse_cookie_file(path: &Utf8Path) -> anyhow::Result<Arc<CookieJar>> {
 
         let name = fields[5];
         let value = fields[6];
-        jar.add_cookie_str(&format!("{name}={value}"), &tumblr_url);
+        cookies.push(format!("{name}={value}"));
     }
 
-    Ok(Arc::new(jar))
+    Ok(cookies)
 }
 
 /// Establishes the run's API session from the saved credentials, refreshing
@@ -379,7 +424,10 @@ pub async fn authenticate(
     fs_err::create_dir_all(data_dir)?;
     let auth_file_path = data_dir.join("auth.json");
 
-    let cookie_jar = cookies_file.map(parse_cookie_file).transpose()?;
+    let cookies = cookies_file
+        .map(parse_cookie_file)
+        .transpose()?
+        .unwrap_or_default();
 
     let auth = if reauth {
         interactive_auth(consumer_key, consumer_secret, &auth_file_path, headless).await?
@@ -397,7 +445,7 @@ pub async fn authenticate(
         consumer_secret,
         auth,
         auth_file_path,
-        cookie_jar,
+        cookies,
         dashboard,
     )
 }
@@ -439,7 +487,7 @@ async fn load_saved_auth(
     let oauth_config = make_oauth_config(consumer_key, consumer_secret)?;
     match oauth_config.refresh_access_token(refresh_token).await {
         Ok(new_token) => {
-            let refreshed = auth_from_token(new_token, auth.refresh_token);
+            let refreshed = auth_from_token(new_token.into(), auth.refresh_token);
             save_auth(&refreshed, auth_file_path)?;
             Ok(Some(refreshed))
         }
@@ -455,7 +503,6 @@ async fn load_saved_auth(
 mod tests {
     use super::*;
     use crate::api::ClientSource as _;
-    use crabrave::oauth::OAuth2Token;
 
     fn temp_auth_path(tag: &str) -> camino::Utf8PathBuf {
         let dir = std::env::temp_dir();
@@ -472,15 +519,42 @@ mod tests {
             refresh_token: Some("refresh-0".to_owned()),
             expires_at: Some(chrono::Utc::now().timestamp() - 1),
         };
-        Session::new("key", "secret", auth, path.to_owned(), None, false).unwrap()
+        Session::new("key", "secret", auth, path.to_owned(), Vec::new(), false).unwrap()
     }
 
-    fn renewed(access_token: &str, refresh_token: Option<&str>) -> OAuth2Token {
-        OAuth2Token {
+    fn renewed(access_token: &str, refresh_token: Option<&str>) -> IssuedToken {
+        IssuedToken {
             access_token: access_token.to_owned(),
             refresh_token: refresh_token.map(str::to_owned),
             expires_in: Some(2520),
         }
+    }
+
+    #[test]
+    fn media_requests_carry_the_cookies_file_only_to_tumblrs_site() {
+        use reqwest::cookie::CookieStore as _;
+
+        let path = temp_auth_path("cookies");
+        fs_err::write(
+            &path,
+            "# Netscape HTTP Cookie File\n\
+             .tumblr.com\tTRUE\t/\tTRUE\t0\tpfg\tone\n\
+             #HttpOnly_www.tumblr.com\tFALSE\t/\tTRUE\t0\tsid\ttwo\n\
+             .example.com\tTRUE\t/\tTRUE\t0\tother\tthree\n",
+        )
+        .unwrap();
+        let cookies = parse_cookie_file(&path).unwrap();
+        fs_err::remove_file(&path).unwrap();
+        assert_eq!(cookies, ["pfg=one", "sid=two"]);
+
+        let jar = cookie_jar(&cookies).unwrap();
+        let sent = |url: &str| {
+            jar.cookies(&url.parse().unwrap())
+                .map(|header| header.to_str().unwrap().to_owned())
+        };
+        let to_site = sent("https://www.tumblr.com/video_file/1").unwrap();
+        assert!(to_site.contains("pfg=one") && to_site.contains("sid=two"), "{to_site}");
+        assert_eq!(sent("https://web.archive.org/web/0/x"), None);
     }
 
     #[test]

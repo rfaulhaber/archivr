@@ -52,9 +52,14 @@
             cargoLock.lockFile = ./Cargo.lock;
             # nixpkgs' cargo setup hook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1,
             # which overrides rusqlite's "bundled" feature, so the Nix build
-            # links the system SQLite instead of the amalgamation.
+            # links the system SQLite instead of the amalgamation. It likewise
+            # has aws-lc-sys link the system AWS-LC.
             nativeBuildInputs = [pkgs.pkg-config];
-            buildInputs = [pkgs.sqlite];
+            buildInputs = [pkgs.aws-lc pkgs.sqlite];
+            # The tests build HTTP clients, which fail to initialize without CA
+            # certificates, and talk to a loopback server.
+            nativeCheckInputs = [pkgs.cacert];
+            __darwinAllowLocalNetworking = true;
           };
           default = self'.packages.${projectName};
         };

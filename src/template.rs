@@ -3,8 +3,12 @@
 //! This module provides the templating infrastructure for formatting Tumblr posts.
 //! Users can provide custom Jinja templates or use the built-in default.
 
-use crabrave::handlers::blog::{Note, Post, TrailItem};
-use crabrave::npf::{ContentBlock, InlineFormat};
+use crabrave::PostId;
+use crabrave::handlers::blog::{Note, Post, PostState, TrailItem};
+use crabrave::npf::{
+    AudioBlock, ContentBlock, ImageBlock, InlineFormat, LinkBlock, PaywallBlock, PollBlock,
+    TextBlock, TextSubtype, VideoBlock,
+};
 use minijinja::{AutoEscape, Environment, Value, context};
 
 use crate::notes::PostNotes;
@@ -313,6 +317,16 @@ pub(crate) fn html_escape(s: &str) -> String {
     out
 }
 
+/// A post's state as Tumblr's responses spell it. `PostState::as_str` gives the
+/// spelling that requests take, `queue`, but templates and `archive.db` see
+/// `queued`.
+pub(crate) fn response_state(state: &PostState) -> &str {
+    match state {
+        PostState::Queue => "queued",
+        other => other.as_str(),
+    }
+}
+
 /// Converts a Post to a minijinja Value for template rendering.
 ///
 /// With `no_embeds`, provider embed HTML is stripped here — before any
@@ -333,10 +347,10 @@ fn post_to_value(post: &Post, no_embeds: bool) -> Value {
     let tags: Vec<Value> = post.tags.iter().map(|t| Value::from(t.as_str())).collect();
 
     context! {
-        id => &post.id,
+        id => post.id.as_str(),
         blog_name => &post.blog_name,
         post_url => &post.post_url,
-        post_type => &post.post_type,
+        post_type => post.post_type.as_str(),
         original_type => &post.original_type,
         timestamp => post.timestamp,
         date => &post.date,
@@ -348,41 +362,42 @@ fn post_to_value(post: &Post, no_embeds: bool) -> Value {
         slug => &post.slug,
         short_url => &post.short_url,
         reblog_key => &post.reblog_key,
-        state => &post.state,
+        state => post.state.as_ref().map(response_state),
         reblogged_from_name => &post.reblogged_from_name,
         reblogged_from_url => &post.reblogged_from_url,
         reblogged_root_name => &post.reblogged_root_name,
         reblogged_root_url => &post.reblogged_root_url,
-        liked => post.liked,
-        followed => post.followed,
+        liked => post.liked.unwrap_or_default(),
+        followed => post.followed.unwrap_or_default(),
     }
 }
 
 /// Converts a ContentBlock to a minijinja Value
 fn content_block_to_value(block: &ContentBlock, no_embeds: bool) -> Value {
     match block {
-        ContentBlock::Text {
+        ContentBlock::Text(TextBlock {
             text,
             subtype,
             formatting,
             indent_level,
-        } => {
+            ..
+        }) => {
             let formatting = formatting.as_deref().unwrap_or(&[]);
             context! {
                 type => "text",
                 text => text,
                 // Pre-rendered, formatting-aware HTML (already escaped + wrapped).
                 text_html => render_formatted_text(text, formatting),
-                subtype => subtype,
+                subtype => subtype.as_ref().map(TextSubtype::as_str),
                 indent_level => indent_level,
             }
         }
-        ContentBlock::Image {
+        ContentBlock::Image(ImageBlock {
             media,
             alt_text,
             caption,
             ..
-        } => {
+        }) => {
             let Some(m) = media
                 .iter()
                 .find(|obj| matches!(obj.has_original_dimensions, Some(true)))
@@ -404,14 +419,14 @@ fn content_block_to_value(block: &ContentBlock, no_embeds: bool) -> Value {
                 caption => caption,
             }
         }
-        ContentBlock::Video {
+        ContentBlock::Video(VideoBlock {
             media,
             url,
             provider,
             embed_html,
             duration,
             ..
-        } => {
+        }) => {
             // Wrap in a list so the renderer's list-indexing logic finds it,
             // matching how audio media is emitted.
             let media_values: Vec<Value> = media
@@ -434,7 +449,7 @@ fn content_block_to_value(block: &ContentBlock, no_embeds: bool) -> Value {
                 duration => duration,
             }
         }
-        ContentBlock::Audio {
+        ContentBlock::Audio(AudioBlock {
             media,
             url,
             provider,
@@ -443,7 +458,7 @@ fn content_block_to_value(block: &ContentBlock, no_embeds: bool) -> Value {
             title,
             embed_html,
             ..
-        } => {
+        }) => {
             // Wrap in a list so the renderer's list-indexing logic finds it,
             // matching how video media is emitted.
             let media_values: Vec<Value> = media
@@ -466,12 +481,12 @@ fn content_block_to_value(block: &ContentBlock, no_embeds: bool) -> Value {
                 embed_html => if no_embeds { &None } else { embed_html },
             }
         }
-        ContentBlock::Link {
+        ContentBlock::Link(LinkBlock {
             url,
             title,
             description,
             ..
-        } => {
+        }) => {
             context! {
                 type => "link",
                 url => url,
@@ -479,20 +494,21 @@ fn content_block_to_value(block: &ContentBlock, no_embeds: bool) -> Value {
                 description => description,
             }
         }
-        ContentBlock::Paywall { text, .. } => {
+        ContentBlock::Paywall(PaywallBlock { text, .. }) => {
             context! {
                 type => "paywall",
                 text => text,
             }
         }
-        ContentBlock::Poll {
+        ContentBlock::Poll(PollBlock {
             client_id,
             question,
             answers,
             settings,
             created_at,
             timestamp,
-        } => {
+            ..
+        }) => {
             let answer_values: Vec<Value> = answers
                 .iter()
                 .map(|a| {
@@ -537,7 +553,7 @@ fn format_note_date(timestamp: i64) -> Option<String> {
 /// Converts a Note to a minijinja Value
 fn note_to_value(note: &Note) -> Value {
     context! {
-        note_type => &note.note_type,
+        note_type => note.note_type.as_str(),
         timestamp => note.timestamp,
         date => format_note_date(note.timestamp),
         blog_name => &note.blog_name,
@@ -590,7 +606,7 @@ fn trail_item_to_value(item: &TrailItem, no_embeds: bool) -> Value {
 
     let post = item.post.as_ref().map(|p| {
         context! {
-            id => &p.id,
+            id => p.id.as_ref().map(PostId::as_str),
         }
     });
 
@@ -598,7 +614,7 @@ fn trail_item_to_value(item: &TrailItem, no_embeds: bool) -> Value {
         content => content,
         blog => blog,
         post => post,
-        is_root_item => item.is_root_item,
+        is_root_item => item.is_root_item.unwrap_or_default(),
     }
 }
 
@@ -1039,12 +1055,7 @@ mod tests {
     #[test]
     fn render_escapes_text_block_content() {
         let mut post = minimal_post();
-        post.content = vec![ContentBlock::Text {
-            text: "<script>alert('xss')</script>".to_string(),
-            subtype: None,
-            formatting: None,
-            indent_level: None,
-        }];
+        post.content = vec![ContentBlock::text("<script>alert('xss')</script>")];
 
         let html = PostRenderer::new().unwrap().render(&post, None, None).unwrap();
         assert!(html.contains("&lt;script&gt;"));
@@ -1110,24 +1121,12 @@ mod tests {
 
     fn text_block(text: &str, formatting: Vec<InlineFormat>) -> Post {
         let mut post = minimal_post();
-        post.content = vec![ContentBlock::Text {
-            text: text.to_owned(),
-            subtype: None,
-            formatting: Some(formatting),
-            indent_level: None,
-        }];
+        post.content = vec![TextBlock::new(text).formatting(formatting).into()];
         post
     }
 
     fn fmt(start: usize, end: usize, ty: &str) -> InlineFormat {
-        InlineFormat {
-            start,
-            end,
-            format_type: ty.to_owned(),
-            url: None,
-            blog: None,
-            hex: None,
-        }
+        InlineFormat::new(start..end, ty.into())
     }
 
     #[test]
@@ -1272,12 +1271,7 @@ mod tests {
     #[test]
     fn render_text_block_applies_subtype_class() {
         let mut post = minimal_post();
-        post.content = vec![ContentBlock::Text {
-            text: "A heading".to_string(),
-            subtype: Some("heading1".to_string()),
-            formatting: None,
-            indent_level: None,
-        }];
+        post.content = vec![ContentBlock::heading("A heading")];
 
         let html = PostRenderer::new().unwrap().render(&post, None, None).unwrap();
         assert!(html.contains(r#"class="content-block heading1""#));
@@ -1370,6 +1364,30 @@ mod tests {
             .render(&post, None, Some(&notes))
             .unwrap();
         assert!(!html.contains("<details class=\"notes\">"));
+    }
+
+    #[test]
+    fn a_queued_post_keeps_the_state_tumblr_returns() {
+        let mut json = crate::test_support::post_json("1");
+        json["state"] = serde_json::json!("queued");
+        let post: Post = serde_json::from_value(json).unwrap();
+        let renderer = PostRenderer::with_template("{{ post.state }}").unwrap();
+        assert_eq!(renderer.render(&post, None, None).unwrap(), "queued");
+    }
+
+    #[test]
+    fn booleans_tumblr_leaves_out_are_false_in_templates() {
+        let mut json = crate::test_support::post_json("1");
+        let object = json.as_object_mut().unwrap();
+        object.remove("liked");
+        object.remove("followed");
+        object.insert("trail".to_owned(), serde_json::json!([{ "content": [] }]));
+        let post: Post = serde_json::from_value(json).unwrap();
+        let renderer = PostRenderer::with_template(
+            "{{ post.liked }} {{ post.followed }} {{ post.trail[0].is_root_item }}",
+        )
+        .unwrap();
+        assert_eq!(renderer.render(&post, None, None).unwrap(), "False False False");
     }
 
     #[test]

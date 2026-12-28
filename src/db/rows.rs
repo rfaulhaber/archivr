@@ -6,11 +6,15 @@
 use std::collections::HashMap;
 
 use anyhow::Context as _;
+use crabrave::PostId;
 use crabrave::handlers::blog::{Post, TrailItem};
-use crabrave::npf::ContentBlock;
+use crabrave::npf::{
+    AudioBlock, ContentBlock, ImageBlock, LinkBlock, PaywallBlock, PollBlock, TextBlock, VideoBlock,
+};
 
 use crate::media::best_image_variant;
 use crate::notes::PostNotes;
+use crate::template::response_state;
 
 /// Which part of a blog a post was archived from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,10 +169,11 @@ pub fn build_rows(rec: &PostRecord<'_>) -> anyhow::Result<PostRows> {
     let post = rec.post;
     let id = post
         .id
+        .as_str()
         .parse::<i64>()
         .with_context(|| format!("post id {:?} is not a 64-bit integer", post.id))?;
 
-    let root_id = post.reblogged_root_id.as_deref();
+    let root_id = post.reblogged_root_id.as_ref().map(PostId::as_str);
     let mut trail: Vec<TrailRow> = post
         .trail
         .iter()
@@ -179,7 +184,7 @@ pub fn build_rows(rec: &PostRecord<'_>) -> anyhow::Result<PostRows> {
                 position: row_position(index),
                 blog: non_empty(item.blog.as_ref().and_then(|b| b.name.as_deref())),
                 source_post_id: source_post_id.map(str::to_owned),
-                is_root: item.is_root_item
+                is_root: item.is_root_item == Some(true)
                     || (source_post_id.is_some() && source_post_id == root_id),
                 text: trail_item_text(item),
             }
@@ -187,12 +192,12 @@ pub fn build_rows(rec: &PostRecord<'_>) -> anyhow::Result<PostRows> {
         .collect();
     // Posts as archivr fetches them carry no root marker: `reblogged_root_*`
     // needs `reblog_info`, which archivr doesn't request, and real trail items
-    // arrive with `is_root_item` false. The trail is ordered root first, so
+    // arrive without `is_root_item`. The trail is ordered root first, so
     // with nothing named the first item is the root; a named root that isn't
     // in the trail is not guessed at.
     if root_id.is_none()
         && let Some(first) = trail.first_mut()
-        && !post.trail.iter().any(|item| item.is_root_item)
+        && !post.trail.iter().any(|item| item.is_root_item == Some(true))
     {
         first.is_root = true;
     }
@@ -244,7 +249,7 @@ pub fn build_rows(rec: &PostRecord<'_>) -> anyhow::Result<PostRows> {
         timestamp: post.timestamp,
         date: format_date(post.timestamp),
         original_type: non_empty(post.original_type.as_deref()),
-        state: non_empty(post.state.as_deref()),
+        state: non_empty(post.state.as_ref().map(response_state)),
         post_url: non_empty(Some(&post.post_url)),
         short_url: non_empty(post.short_url.as_deref()),
         slug: non_empty(post.slug.as_deref()),
@@ -285,7 +290,8 @@ fn trail_item_text(item: &TrailItem) -> String {
 fn trail_item_post_id(item: &TrailItem) -> Option<&str> {
     item.post
         .as_ref()
-        .and_then(|p| p.id.as_deref())
+        .and_then(|p| p.id.as_ref())
+        .map(PostId::as_str)
         .filter(|id| !id.is_empty())
 }
 
@@ -314,18 +320,18 @@ fn push_block_media(
     for block in blocks {
         // The embed URL only applies to video/audio: images have no external form.
         let (kind, media, embed_url, alt_text) = match block {
-            ContentBlock::Image {
+            ContentBlock::Image(ImageBlock {
                 media, alt_text, ..
-            } => (
+            }) => (
                 "image",
                 best_image_variant(media),
                 None,
                 alt_text.as_deref(),
             ),
-            ContentBlock::Video { media, url, .. } => {
+            ContentBlock::Video(VideoBlock { media, url, .. }) => {
                 ("video", media.as_deref(), url.as_deref(), None)
             }
-            ContentBlock::Audio { media, url, .. } => {
+            ContentBlock::Audio(AudioBlock { media, url, .. }) => {
                 ("audio", media.as_deref(), url.as_deref(), None)
             }
             _ => continue,
@@ -394,7 +400,7 @@ fn note_rows(notes: &PostNotes) -> Vec<NoteRow> {
         .enumerate()
         .map(|(index, note)| NoteRow {
             position: row_position(index),
-            note_type: note.note_type.clone(),
+            note_type: note.note_type.to_string(),
             blog_name: non_empty(Some(&note.blog_name)),
             timestamp: Some(note.timestamp),
             text: non_empty(note.reply_text.as_deref())
@@ -427,17 +433,17 @@ pub fn blocks_text(blocks: &[ContentBlock]) -> String {
     let mut lines: Vec<&str> = Vec::new();
     for block in blocks {
         match block {
-            ContentBlock::Text { text, .. } => lines.push(text),
+            ContentBlock::Text(TextBlock { text, .. }) => lines.push(text),
             // The URL and site name are searchable too: a link post can be
             // nothing but a bare link block.
-            ContentBlock::Link {
+            ContentBlock::Link(LinkBlock {
                 url,
                 title,
                 description,
                 author,
                 site_name,
                 ..
-            } => {
+            }) => {
                 lines.extend(
                     [title, description, site_name, author]
                         .into_iter()
@@ -446,32 +452,32 @@ pub fn blocks_text(blocks: &[ContentBlock]) -> String {
                 );
                 lines.push(url);
             }
-            ContentBlock::Poll {
+            ContentBlock::Poll(PollBlock {
                 question, answers, ..
-            } => {
+            }) => {
                 lines.push(question);
                 lines.extend(answers.iter().map(|a| a.answer_text.as_str()));
             }
-            ContentBlock::Audio {
+            ContentBlock::Audio(AudioBlock {
                 title,
                 artist,
                 album,
                 ..
-            } => lines.extend(
+            }) => lines.extend(
                 [title, artist, album]
                     .into_iter()
                     .flatten()
                     .map(String::as_str),
             ),
-            ContentBlock::Image {
+            ContentBlock::Image(ImageBlock {
                 alt_text, caption, ..
-            } => lines.extend(
+            }) => lines.extend(
                 [alt_text, caption]
                     .into_iter()
                     .flatten()
                     .map(String::as_str),
             ),
-            ContentBlock::Paywall { title, text, .. } => {
+            ContentBlock::Paywall(PaywallBlock { title, text, .. }) => {
                 lines.extend([title, text].into_iter().flatten().map(String::as_str));
             }
             _ => {}
@@ -1447,6 +1453,12 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_post_keeps_the_state_tumblr_returns() {
+        let post = post_with(|v| v["state"] = json!("queued"));
+        assert_eq!(rows_for(&post).post.state.as_deref(), Some("queued"));
+    }
+
+    #[test]
     fn record_context_is_copied_to_the_row() {
         let post = post_with(|_| {});
         let record = PostRecord {
@@ -1484,14 +1496,13 @@ mod tests {
                 })),
                 note(json!({"type": "like", "timestamp": 300, "blog_name": "liker"})),
             ],
-            rollup_notes: vec![crabrave::handlers::blog::RollupNoteGroup {
-                notes: vec![note(
-                    json!({"type": "like", "timestamp": 1, "blog_name": "rolled"}),
-                )],
-                total_notes: 1,
-                total_likes: None,
-                total_reblogs: None,
-            }],
+            rollup_notes: vec![
+                serde_json::from_value(json!({
+                    "notes": [{"type": "like", "timestamp": 1, "blog_name": "rolled"}],
+                    "total_notes": 1,
+                }))
+                .unwrap(),
+            ],
         };
         let rows = build_rows(&PostRecord {
             post: &post,

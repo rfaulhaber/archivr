@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use crabrave::handlers::blog::Post;
-use crabrave::npf::{ContentBlock, MediaObject};
+use crabrave::npf::{AudioBlock, ContentBlock, ImageBlock, MediaObject, VideoBlock};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
@@ -61,7 +61,7 @@ pub(crate) fn best_image_variant(media: &[MediaObject]) -> Option<&MediaObject> 
 
 fn collect_from_blocks(blocks: &[ContentBlock], urls: &mut Vec<String>) {
     for block in blocks {
-        if let ContentBlock::Image { media, .. } = block
+        if let ContentBlock::Image(ImageBlock { media, .. }) = block
             && let Some(m) = best_image_variant(media)
             && !m.url.is_empty()
         {
@@ -85,7 +85,7 @@ pub fn collect_video_urls(post: &Post) -> Vec<String> {
     let mut urls = Vec::new();
     for_all_blocks(post, |blocks| {
         for block in blocks {
-            if let ContentBlock::Video { media: Some(media), .. } = block
+            if let ContentBlock::Video(VideoBlock { media: Some(media), .. }) = block
                 && !media.url.is_empty()
             {
                 urls.push(media.url.clone());
@@ -100,7 +100,7 @@ pub fn collect_audio_urls(post: &Post) -> Vec<String> {
     let mut urls = Vec::new();
     for_all_blocks(post, |blocks| {
         for block in blocks {
-            if let ContentBlock::Audio { media: Some(media), .. } = block
+            if let ContentBlock::Audio(AudioBlock { media: Some(media), .. }) = block
                 && !media.url.is_empty()
             {
                 urls.push(media.url.clone());
@@ -116,7 +116,7 @@ pub fn collect_external_video_urls(post: &Post) -> Vec<String> {
     let mut urls = Vec::new();
     for_all_blocks(post, |blocks| {
         for block in blocks {
-            if let ContentBlock::Video { media, url: Some(url), .. } = block
+            if let ContentBlock::Video(VideoBlock { media, url: Some(url), .. }) = block
                 && media.as_ref().is_none_or(|m| m.url.is_empty())
                 && !url.is_empty()
             {
@@ -430,9 +430,9 @@ pub fn rewrite_post_media_urls<'a>(
 /// The media-file URLs a block carries, across the block kinds we download.
 fn block_media_urls(block: &ContentBlock) -> Box<dyn Iterator<Item = &str> + '_> {
     match block {
-        ContentBlock::Image { media, .. } => Box::new(media.iter().map(|m| m.url.as_str())),
-        ContentBlock::Video { media: Some(media), .. }
-        | ContentBlock::Audio { media: Some(media), .. } => {
+        ContentBlock::Image(ImageBlock { media, .. }) => Box::new(media.iter().map(|m| m.url.as_str())),
+        ContentBlock::Video(VideoBlock { media: Some(media), .. })
+        | ContentBlock::Audio(AudioBlock { media: Some(media), .. }) => {
             Box::new(std::iter::once(media.url.as_str()))
         }
         _ => Box::new(std::iter::empty()),
@@ -441,23 +441,20 @@ fn block_media_urls(block: &ContentBlock) -> Box<dyn Iterator<Item = &str> + '_>
 
 fn rewrite_media_object(media_obj: &mut MediaObject, url_map: &HashMap<String, String>) {
     if let Some(local_path) = url_map.get(&media_obj.url) {
-        *media_obj = MediaObject {
-            url: local_path.clone(),
-            ..media_obj.clone()
-        };
+        media_obj.url = local_path.clone();
     }
 }
 
 fn rewrite_blocks(blocks: &mut [ContentBlock], url_map: &HashMap<String, String>) {
     for block in blocks {
         match block {
-            ContentBlock::Image { media, .. } => {
+            ContentBlock::Image(ImageBlock { media, .. }) => {
                 for media_obj in media {
                     rewrite_media_object(media_obj, url_map);
                 }
             }
-            ContentBlock::Video { media: Some(media), .. }
-            | ContentBlock::Audio { media: Some(media), .. } => {
+            ContentBlock::Video(VideoBlock { media: Some(media), .. })
+            | ContentBlock::Audio(AudioBlock { media: Some(media), .. }) => {
                 rewrite_media_object(media, url_map);
             }
             _ => {}
@@ -581,8 +578,7 @@ impl ExternalVideoDownloader {
     }
 }
 
-/// Picks a file extension for image bytes by their magic number (the avatar
-/// endpoint doesn't say what format it serves).
+/// Picks a file extension for image bytes by their magic number.
 pub fn image_extension_for_bytes(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "png"
@@ -653,19 +649,15 @@ mod tests {
     use crabrave::npf::MediaObject;
 
     fn make_media(url: &str, has_original: Option<bool>) -> MediaObject {
-        MediaObject {
-            url: url.to_owned(),
-            media_type: None,
-            media_key: None,
-            identifier: None,
-            width: None,
-            height: None,
-            original_dimensions_missing: None,
-            cropped: None,
-            has_original_dimensions: has_original,
-            colors: None,
-            exif: None,
-        }
+        let mut media = MediaObject::new(url);
+        media.has_original_dimensions = has_original;
+        media
+    }
+
+    fn image_block(media: Vec<MediaObject>) -> ContentBlock {
+        let mut block = ImageBlock::default();
+        block.media = media;
+        block.into()
     }
 
     fn make_post(content: Vec<ContentBlock>, trail: Vec<TrailItem>) -> Post {
@@ -709,18 +701,10 @@ mod tests {
     #[test]
     fn collect_image_urls_from_content() {
         let post = make_post(
-            vec![ContentBlock::Image {
-                media: vec![
+            vec![image_block(vec![
                     make_media("https://cdn.tumblr.com/small.jpg", None),
                     make_media("https://cdn.tumblr.com/original.jpg", Some(true)),
-                ],
-                alt_text: None,
-                caption: None,
-                attribution: None,
-                colors: None,
-                feedback_token: None,
-                poster: None,
-            }],
+                ])],
             vec![],
         );
 
@@ -733,15 +717,7 @@ mod tests {
     #[test]
     fn collect_image_urls_falls_back_to_first() {
         let post = make_post(
-            vec![ContentBlock::Image {
-                media: vec![make_media("https://cdn.tumblr.com/only.jpg", None)],
-                alt_text: None,
-                caption: None,
-                attribution: None,
-                colors: None,
-                feedback_token: None,
-                poster: None,
-            }],
+            vec![image_block(vec![make_media("https://cdn.tumblr.com/only.jpg", None)])],
             vec![],
         );
 
@@ -753,15 +729,7 @@ mod tests {
     #[test]
     fn collect_image_urls_skips_empty_media() {
         let post = make_post(
-            vec![ContentBlock::Image {
-                media: vec![],
-                alt_text: None,
-                caption: None,
-                attribution: None,
-                colors: None,
-                feedback_token: None,
-                poster: None,
-            }],
+            vec![image_block(vec![])],
             vec![],
         );
 
@@ -770,22 +738,12 @@ mod tests {
 
     #[test]
     fn collect_image_urls_includes_trail() {
-        let trail = vec![TrailItem {
-            content: vec![ContentBlock::Image {
-                media: vec![make_media("https://cdn.tumblr.com/trail.jpg", Some(true))],
-                alt_text: None,
-                caption: None,
-                attribution: None,
-                colors: None,
-                feedback_token: None,
-                poster: None,
-            }],
-            content_raw: None,
-            layout: vec![],
-            post: None,
-            blog: None,
-            is_root_item: false,
-        }];
+        let mut item: TrailItem = serde_json::from_value(serde_json::json!({})).unwrap();
+        item.content = vec![image_block(vec![make_media(
+            "https://cdn.tumblr.com/trail.jpg",
+            Some(true),
+        )])];
+        let trail = vec![item];
 
         let post = make_post(vec![], trail);
         let urls = collect_image_urls(&post);
@@ -796,12 +754,7 @@ mod tests {
     #[test]
     fn collect_image_urls_ignores_non_image_blocks() {
         let post = make_post(
-            vec![ContentBlock::Text {
-                text: "hello".to_owned(),
-                subtype: None,
-                formatting: None,
-                indent_level: None,
-            }],
+            vec![ContentBlock::text("hello")],
             vec![],
         );
 
@@ -846,15 +799,7 @@ mod tests {
     #[test]
     fn rewrite_post_media_urls_no_map() {
         let post = make_post(
-            vec![ContentBlock::Image {
-                media: vec![make_media("https://cdn.tumblr.com/img.jpg", Some(true))],
-                alt_text: None,
-                caption: None,
-                attribution: None,
-                colors: None,
-                feedback_token: None,
-                poster: None,
-            }],
+            vec![image_block(vec![make_media("https://cdn.tumblr.com/img.jpg", Some(true))])],
             vec![],
         );
 
@@ -865,15 +810,7 @@ mod tests {
     #[test]
     fn rewrite_post_media_urls_with_map() {
         let post = make_post(
-            vec![ContentBlock::Image {
-                media: vec![make_media("https://cdn.tumblr.com/img.jpg", Some(true))],
-                alt_text: None,
-                caption: None,
-                attribution: None,
-                colors: None,
-                feedback_token: None,
-                poster: None,
-            }],
+            vec![image_block(vec![make_media("https://cdn.tumblr.com/img.jpg", Some(true))])],
             vec![],
         );
 
@@ -886,7 +823,7 @@ mod tests {
         let result = rewrite_post_media_urls(&post, &url_map);
         assert!(matches!(result, Cow::Owned(_)));
 
-        if let ContentBlock::Image { media, .. } = &result.content[0] {
+        if let ContentBlock::Image(ImageBlock { media, .. }) = &result.content[0] {
             assert_eq!(media[0].url, "media/images/local.jpg");
         } else {
             panic!("expected Image block");
@@ -937,15 +874,7 @@ mod tests {
         fs_err::create_dir_all(&out).unwrap();
 
         let with_media = make_post(
-            vec![ContentBlock::Image {
-                media: vec![make_media("https://cdn.tumblr.com/a.jpg", Some(true))],
-                alt_text: None,
-                caption: None,
-                attribution: None,
-                colors: None,
-                feedback_token: None,
-                poster: None,
-            }],
+            vec![image_block(vec![make_media("https://cdn.tumblr.com/a.jpg", Some(true))])],
             vec![],
         );
         let without_media = make_post(vec![], vec![]);
@@ -1011,13 +940,13 @@ mod tests {
         let result = rewrite_post_media_urls(&post, &url_map);
         assert!(matches!(result, Cow::Owned(_)));
         match &result.content[0] {
-            ContentBlock::Video { media: Some(m), .. } => {
+            ContentBlock::Video(VideoBlock { media: Some(m), .. }) => {
                 assert_eq!(m.url, "media/videos/local.mp4");
             }
             _ => panic!("expected Video block"),
         }
         match &result.content[1] {
-            ContentBlock::Audio { media: Some(m), .. } => {
+            ContentBlock::Audio(AudioBlock { media: Some(m), .. }) => {
                 assert_eq!(m.url, "media/audio/local.mp3");
             }
             _ => panic!("expected Audio block"),
